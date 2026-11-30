@@ -1,0 +1,10 @@
+seed: 42
+
+paths:
+  raw_data: "data/raw"
+  processed_data: "data/processed"
+  submissions: "data/submissions"
+
+task:
+  name: "SemEval-2027 Task 3"
+  subtasks: [1, 2]

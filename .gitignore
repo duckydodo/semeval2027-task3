@@ -1,0 +1,37 @@
+# Data and archives
+data/*
+!data/*/
+data/*/*
+!data/**/.gitkeep
+*.zip
+*.tar.gz
+*.tsv
+*.csv
+*.jsonl
+*.parquet
+
+# Model weights, caches, and outputs
+models/
+checkpoints/
+embeddings/
+*.pt
+*.bin
+*.safetensors
+*.onnx
+.cache/
+huggingface/
+outputs/
+submissions/
+logs/
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+.vscode/
+.idea/
