@@ -210,17 +210,8 @@ def evaluate_subtask2_sweep(
     score_dict: dict[str, np.ndarray],
     gold_dir: Path = Path("data/raw/dev"),
     out_root: Path = Path("data/submissions/subtask2_sweep"),
-    dummy_sub1_path: Path = Path("data/raw/submission_dev_random/SV_subtask1.jsonl"),
 ) -> list[dict[str, Any]]:
     """Evaluate global thresholds, adaptive thresholding, and ensemble on dev/SV."""
-    import json
-
-    dummy_s1: list[dict[str, Any]] = []
-    with dummy_sub1_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                dummy_s1.append(json.loads(line))
-
     if len(score_dict) >= 2:
         normed = [_minmax_norm(s) for s in score_dict.values()]
         score_dict = {**score_dict, "ensemble_avg": np.mean(normed, axis=0)}
@@ -234,7 +225,7 @@ def evaluate_subtask2_sweep(
         for th in thresholds:
             preds = predict_global_threshold(records, scores, th)
             res = evaluate_predictions(
-                dummy_s1, preds, gold_dir, out_root / f"{name}_th_{th}"
+                None, preds, gold_dir, out_root / f"{name}_th_{th}"
             )
             f1 = float(res["results"]["subtask2"]["average"])
             print(f"{name:>18} | {f'th={th:.2f}':>14} | {f1:8.4f}")
@@ -242,7 +233,7 @@ def evaluate_subtask2_sweep(
 
         adap_preds = predict_per_word_adaptive(records, scores)
         res = evaluate_predictions(
-            dummy_s1, adap_preds, gold_dir, out_root / f"{name}_adaptive"
+            None, adap_preds, gold_dir, out_root / f"{name}_adaptive"
         )
         f1 = float(res["results"]["subtask2"]["average"])
         print(f"{name:>18} | {'adaptive_gmm':>14} | {f1:8.4f}")

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -19,42 +18,53 @@ def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
 
 
 def evaluate_predictions(
-    sub1_preds: list[dict[str, Any]],
+    sub1_preds: list[dict[str, Any]] | None,
     sub2_preds: list[dict[str, Any]] | None,
     gold_dir: Path,
     out_dir: Path,
     eval_script: Path = Path("external/official_eval/evaluation.py"),
-    fallback_sub2: Path = Path("data/raw/submission_dev_random/SV_subtask2.jsonl"),
 ) -> dict[str, Any]:
-    """Write submission JSONLs, zip them, run official evaluation.py, and return scores."""
+    """Write submission JSONLs (with symmetric dummy fallbacks), zip, and run evaluation.py."""
+    if sub1_preds is None and sub2_preds is None:
+        raise ValueError("At least one of sub1_preds or sub2_preds must be provided.")
+
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    normalized_s1 = []
-    for rec in sub1_preds:
-        lbl = rec["label"]
-        if not isinstance(lbl, list):
-            lbl = [int(lbl)]
-        else:
-            lbl = [int(x) for x in lbl]
-        normalized_s1.append(
+    if sub1_preds is not None:
+        normalized_s1 = [
             {
                 "word": str(rec["word"]),
                 "period_label": str(rec["period_label"]),
                 "sentence_id": str(rec["sentence_id"]),
-                "label": lbl,
+                "label": [int(x) for x in rec["label"]]
+                if isinstance(rec["label"], list)
+                else [int(rec["label"])],
             }
-        )
-
-    s1_path = out_dir / "SV_subtask1.jsonl"
-    _write_jsonl(s1_path, normalized_s1)
-
-    s2_path = out_dir / "SV_subtask2.jsonl"
-    if sub2_preds is not None:
-        _write_jsonl(s2_path, sub2_preds)
-    elif fallback_sub2.exists():
-        shutil.copy2(fallback_sub2, s2_path)
+            for rec in sub1_preds
+        ]
     else:
-        dummy_s2 = [
+        assert sub2_preds is not None
+        normalized_s1 = [
+            {
+                "word": str(rec["word"]),
+                "period_label": str(rec.get("period_label", "0000-0000")),
+                "sentence_id": str(rec["sentence_id"]),
+                "label": [0],
+            }
+            for rec in sub2_preds
+        ]
+
+    if sub2_preds is not None:
+        normalized_s2 = [
+            {
+                "word": str(rec["word"]),
+                "sentence_id": str(rec["sentence_id"]),
+                "label": int(rec["label"]),
+            }
+            for rec in sub2_preds
+        ]
+    else:
+        normalized_s2 = [
             {
                 "word": str(rec["word"]),
                 "sentence_id": str(rec["sentence_id"]),
@@ -62,7 +72,11 @@ def evaluate_predictions(
             }
             for rec in normalized_s1
         ]
-        _write_jsonl(s2_path, dummy_s2)
+
+    s1_path = out_dir / "SV_subtask1.jsonl"
+    s2_path = out_dir / "SV_subtask2.jsonl"
+    _write_jsonl(s1_path, normalized_s1)
+    _write_jsonl(s2_path, normalized_s2)
 
     zip_path = out_dir / "submission.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
