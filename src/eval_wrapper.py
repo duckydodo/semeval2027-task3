@@ -31,28 +31,30 @@ def evaluate_predictions(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if sub1_preds is not None:
-        normalized_s1 = [
-            {
+        normalized_s1 = []
+        for rec in sub1_preds:
+            item: dict[str, Any] = {
                 "word": str(rec["word"]),
-                "period_label": str(rec["period_label"]),
                 "sentence_id": str(rec["sentence_id"]),
                 "label": [int(x) for x in rec["label"]]
                 if isinstance(rec["label"], list)
                 else [int(rec["label"])],
             }
-            for rec in sub1_preds
-        ]
+            if "period_label" in rec and rec["period_label"] is not None:
+                item["period_label"] = str(rec["period_label"])
+            normalized_s1.append(item)
     else:
         assert sub2_preds is not None
-        normalized_s1 = [
-            {
+        normalized_s1 = []
+        for rec in sub2_preds:
+            item = {
                 "word": str(rec["word"]),
-                "period_label": str(rec.get("period_label", "0000-0000")),
                 "sentence_id": str(rec["sentence_id"]),
                 "label": [0],
             }
-            for rec in sub2_preds
-        ]
+            if "period_label" in rec and rec["period_label"] is not None:
+                item["period_label"] = str(rec["period_label"])
+            normalized_s1.append(item)
 
     if sub2_preds is not None:
         normalized_s2 = [
@@ -98,3 +100,21 @@ def evaluate_predictions(
         scores = json.load(f)
     print(json.dumps(scores.get("results", scores), indent=2))
     return scores
+
+
+if __name__ == "__main__":
+    from src.data_loader import load_dev_split
+
+    dev_records = load_dev_split(Path("data/raw/dev/SV"))
+    dummy_s2 = [
+        {"word": r.word, "sentence_id": r.sentence_id, "label": 0}
+        for r in dev_records
+    ]
+    res = evaluate_predictions(
+        sub1_preds=None,
+        sub2_preds=dummy_s2,
+        gold_dir=Path("data/raw/dev"),
+        out_dir=Path("data/submissions/sanity_check_s2_only"),
+    )
+    assert not res.get("errors"), f"Unexpected evaluation errors: {res.get('errors')}"
+    print("Self-test PASSED: sub1_preds=None with dummy sub2_preds succeeded.")

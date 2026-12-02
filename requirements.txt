@@ -5,3 +5,6 @@ scikit-learn
 pyyaml
 tqdm
 bcubed
+torch
+transformers
+sentence-transformers
