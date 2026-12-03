@@ -4,10 +4,44 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import random
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def _norm_stem(s: str) -> str:
+    return s.lower().replace("ä", "a").replace("ö", "o").replace("å", "a")
+
+
+def validate_and_repair_span(
+    text: str, word: str, start: int, end: int
+) -> tuple[int, int, bool]:
+    """Validate (start, end) against word; repair via regex word-boundary search if corrupted."""
+    pref = min(3, len(word))
+    w_norm = _norm_stem(word)
+    if 0 <= start < end <= len(text):
+        span = text[start:end]
+        if span == span.strip() and any(ch.isalnum() for ch in span):
+            s_norm = _norm_stem(span)
+            if s_norm.startswith(w_norm[:pref]) or (
+                len(w_norm) >= 2 and s_norm.startswith(w_norm[0]) and w_norm[-1] in s_norm
+            ):
+                return start, end, False
+
+    tokens = list(re.finditer(r"\w+", text, flags=re.UNICODE))
+    exact = [m for m in tokens if _norm_stem(m.group(0)) == w_norm]
+    candidates = exact or [
+        m for m in tokens if _norm_stem(m.group(0)).startswith(w_norm[:pref])
+    ]
+    if candidates:
+        best = min(candidates, key=lambda m: abs(m.start() - start))
+        return best.start(), best.end(), True
+    return max(0, min(start, len(text))), max(0, min(end, len(text))), False
 
 
 @dataclass
@@ -95,16 +129,31 @@ def load_dev_split(split_dir: Path) -> list[UsageRecord]:
     for rec in _read_jsonl(usages_path):
         word = str(rec["word"])
         sent_id = str(rec["sentence_id"])
+        text = str(rec["text"])
+        start, end, repaired = validate_and_repair_span(
+            text, word, int(rec["start"]), int(rec["end"])
+        )
+        if repaired:
+            logger.warning(
+                "Repaired span for %s (%s): (%s, %s) -> (%s, %s) [%r]",
+                sent_id,
+                word,
+                rec["start"],
+                rec["end"],
+                start,
+                end,
+                text[start:end],
+            )
         key = (word, sent_id)
         records.append(
             UsageRecord(
                 word=word,
                 sentence_id=sent_id,
-                text=str(rec["text"]),
+                text=text,
                 pos=str(rec["pos"]) if rec.get("pos") is not None else None,
                 period_label=str(rec["period_label"]),
-                start=int(rec["start"]),
-                end=int(rec["end"]),
+                start=start,
+                end=end,
                 year=_parse_optional_int(rec.get("year")),
                 definition=defs_by_word.get(word),
                 gold_s1=s1_by_key.get(key),
