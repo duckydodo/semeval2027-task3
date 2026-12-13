@@ -131,11 +131,17 @@ def run_subtask2_experiment(
     for i, r in enumerate(records):
         by_word[r.word].append(i)
 
-    if len(scores_dict) >= 2:
-        scores_dict = {
-            **scores_dict,
-            "ensemble": np.mean([_minmax(v) for v in scores_dict.values()], axis=0),
-        }
+    eval_models: dict[str, np.ndarray] = dict(scores_dict)
+    combos = [
+        ("xl_lexeme+bge_reranker", ("xl_lexeme", "bge_reranker")),
+        ("xl_lexeme+xnli", ("xl_lexeme", "xnli")),
+        ("xl_lexeme+bge_reranker+xnli", ("xl_lexeme", "bge_reranker", "xnli")),
+    ]
+    for combo_name, keys in combos:
+        if all(k in scores_dict for k in keys):
+            eval_models[combo_name] = np.mean([_minmax(scores_dict[k]) for k in keys], axis=0)
+    if len(scores_dict) >= 2 and len(eval_models) == len(scores_dict):
+        eval_models["ensemble"] = np.mean([_minmax(v) for v in scores_dict.values()], axis=0)
 
     clusters_by_word: dict[str, np.ndarray] = {}
     if embs is not None:
@@ -148,13 +154,15 @@ def run_subtask2_experiment(
                     n_clusters=None, metric="cosine", linkage="average", distance_threshold=0.35
                 ).fit_predict(w_emb)
             )
-        alphas = [0.5, 0.7, 1.0]
+        alphas = [0.0, 0.5, 0.7, 1.0]
     else:
         print("  [INFO] Subtask 1 embeddings not cached; running instance-level sweep (alpha=0.0).")
         alphas = [0.0]
 
     best: dict[str, Any] = {"macro_f1": -1.0, "preds": []}
-    for name, inst_scores in scores_dict.items():
+    for name, inst_scores in eval_models.items():
+        best_raw: tuple[float, float] = (-1.0, 0.0)
+        best_pooled: tuple[float, float, float] = (-1.0, 0.0, 0.0)
         for alpha in alphas:
             blended = inst_scores.copy()
             if alpha > 0.0 and embs is not None:
@@ -176,6 +184,10 @@ def run_subtask2_experiment(
                     p = [preds[i]["label"] for i in idxs]
                     per_word[w] = float(f1_score(g, p, average="macro"))
                 macro_f1 = float(np.mean(list(per_word.values())))
+                if alpha == 0.0 and macro_f1 > best_raw[0]:
+                    best_raw = (macro_f1, th)
+                if alpha > 0.0 and macro_f1 > best_pooled[0]:
+                    best_pooled = (macro_f1, alpha, th)
                 if macro_f1 > best["macro_f1"]:
                     best = {
                         "model": name,
@@ -185,6 +197,8 @@ def run_subtask2_experiment(
                         "per_word": per_word,
                         "preds": preds,
                     }
+        pooled_str = f", pooled={best_pooled[0]:.4f} (alpha={best_pooled[1]}, th={best_pooled[2]:.2f})" if best_pooled[0] >= 0 else ""
+        print(f"  {name:30s} | raw={best_raw[0]:.4f} (th={best_raw[1]:.2f}){pooled_str}")
 
     print(
         f"Best Subtask 2: model={best['model']}, alpha={best['alpha']}, "
@@ -206,8 +220,9 @@ def main() -> int:
     embs = np.load(s1_emb_path) if s1_emb_path.exists() else None
 
     s2_scores: dict[str, np.ndarray] = {}
-    for p in sorted(emb_dir.glob("dev_sv_s2_*.npy")):
-        s2_scores[p.stem.removeprefix("dev_sv_s2_")] = np.load(p)
+    for prefix in ("dev_sv_s2_", "dev_sv_sub2_"):
+        for p in sorted(emb_dir.glob(f"{prefix}*.npy")):
+            s2_scores[p.stem.removeprefix(prefix)] = np.load(p)
 
     out_dir = Path("data/submissions/dev_best")
     out_dir.mkdir(parents=True, exist_ok=True)
