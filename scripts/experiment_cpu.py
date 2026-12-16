@@ -149,6 +149,11 @@ def run_subtask2_experiment(
     for combo_name, keys in combos:
         if all(k in scores_dict for k in keys):
             eval_models[combo_name] = np.mean([_minmax(scores_dict[k]) for k in keys], axis=0)
+    if "xl_lexeme" in scores_dict and "xnli" in scores_dict:
+        for w in [0.90, 0.85, 0.80]:
+            eval_models[f"xl_lexeme_w{w:.2f}_xnli"] = (
+                w * scores_dict["xl_lexeme"] + (1.0 - w) * scores_dict["xnli"]
+            )
     if len(scores_dict) >= 2 and len(eval_models) == len(scores_dict):
         eval_models["ensemble"] = np.mean([_minmax(v) for v in scores_dict.values()], axis=0)
 
@@ -164,8 +169,8 @@ def run_subtask2_experiment(
                 ).fit_predict(w_emb)
             )
 
-    inst_thresholds = [0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
-    cluster_thresholds = [0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
+    inst_thresholds = [0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.73, 0.75, 0.78, 0.80, 0.82, 0.85]
+    cluster_thresholds = [0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.73, 0.75, 0.78, 0.80, 0.82, 0.85]
 
     table_rows: list[tuple[str, str, str, float]] = []
     best: dict[str, Any] = {"macro_f1": -1.0, "preds": [], "per_word": {}}
