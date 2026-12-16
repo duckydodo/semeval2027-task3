@@ -28,6 +28,20 @@ def evaluate_predictions(
     if sub1_preds is None and sub2_preds is None:
         raise ValueError("At least one of sub1_preds or sub2_preds must be provided.")
 
+    if not eval_script.exists():
+        eval_script.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/ChangeIsKey/semeval2027-task3.git",
+                str(eval_script.parent),
+            ],
+            check=True,
+        )
+
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if sub1_preds is not None:
@@ -85,12 +99,23 @@ def evaluate_predictions(
         zf.write(s1_path, arcname="SV_subtask1.jsonl")
         zf.write(s2_path, arcname="SV_subtask2.jsonl")
 
+    if gold_dir.is_dir():
+        gold_zip = out_dir / "gold.zip"
+        gold_files = sorted(gold_dir.rglob("subtask[12].jsonl"))
+        if not gold_files:
+            raise FileNotFoundError(f"No subtask1.jsonl or subtask2.jsonl found under {gold_dir}")
+        with zipfile.ZipFile(gold_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for gf in gold_files:
+                zf.write(gf, arcname=f"{gf.parent.name}/{gf.name}")
+    else:
+        gold_zip = gold_dir
+
     scores_path = out_dir / "scores.json"
     cmd = [
         sys.executable,
         str(eval_script),
         str(zip_path),
-        str(gold_dir),
+        str(gold_zip),
         "-o",
         str(scores_path),
     ]
@@ -98,6 +123,12 @@ def evaluate_predictions(
 
     with scores_path.open("r", encoding="utf-8") as f:
         scores = json.load(f)
+
+    errors = scores.get("errors") or []
+    subtask1a = scores.get("results", {}).get("subtask1a", {})
+    if errors or not subtask1a:
+        raise RuntimeError(f"Official evaluation failed: errors={errors}")
+
     print(json.dumps(scores.get("results", scores), indent=2))
     return scores
 
