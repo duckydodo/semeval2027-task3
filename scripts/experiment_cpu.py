@@ -10,18 +10,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.spatial.distance import jensenshannon
-from scipy.stats import spearmanr
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.metrics import f1_score
+from sklearn.mixture import GaussianMixture
 
 from src.data_loader import UsageRecord, load_dev_split
 from src.eval_wrapper import evaluate_predictions
-
-
-def _l2_normalize(x: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(x, axis=-1, keepdims=True)
-    return x / np.where(norms == 0, 1.0, norms)
+from src.subtask1_wsi import predict_subtask1
 
 
 def _minmax(x: np.ndarray) -> np.ndarray:
@@ -29,94 +24,108 @@ def _minmax(x: np.ndarray) -> np.ndarray:
     return np.full_like(x, 0.5) if hi - lo < 1e-8 else (x - lo) / (hi - lo)
 
 
-def _softmax(x: np.ndarray, temp: float) -> np.ndarray:
-    z = (x - np.max(x, axis=-1, keepdims=True)) / temp
-    e = np.exp(z)
-    return e / np.sum(e, axis=-1, keepdims=True)
+def _eval_s2_macro_f1(
+    records: list[UsageRecord],
+    by_word: dict[str, list[int]],
+    pred_labels: list[int],
+) -> tuple[float, dict[str, float]]:
+    per_word: dict[str, float] = {}
+    for w, idxs in by_word.items():
+        g = [records[i].gold_s2 for i in idxs]
+        p = [pred_labels[i] for i in idxs]
+        per_word[w] = float(f1_score(g, p, average="macro"))
+    return float(np.mean(list(per_word.values()))), per_word
 
 
-def run_soft_jsd_experiment(
+def _adaptive_gap_threshold(cluster_scores: list[float], fallback: float = 0.65) -> float:
+    if len(cluster_scores) <= 1:
+        return fallback
+    vals = sorted(cluster_scores)
+    gaps = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+    best_i = int(np.argmax(gaps))
+    return 0.5 * (vals[best_i] + vals[best_i + 1])
+
+
+def _adaptive_gmm_threshold(cluster_scores: list[float], fallback: float = 0.65) -> float:
+    if len(cluster_scores) <= 1 or float(np.std(cluster_scores)) < 1e-8:
+        return fallback
+    arr = np.array(cluster_scores, dtype=np.float64).reshape(-1, 1)
+    gmm = GaussianMixture(n_components=2, random_state=42)
+    gmm.fit(arr)
+    means = sorted(float(m) for m in gmm.means_.ravel())
+    return 0.5 * (means[0] + means[1])
+
+
+def run_unified_subtask1_sweep(
     records: list[UsageRecord],
     embs: np.ndarray,
     gold_dir: Path,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Experiment 1: Subtask 1b Continuous Soft-JSD + Subtask 1a BCubed F1."""
-    print("\n=== Experiment 1: Subtask 1b Continuous Soft-JSD ===")
-    by_word: dict[str, list[int]] = defaultdict(list)
-    for i, r in enumerate(records):
-        by_word[r.word].append(i)
+    """Experiment 1: Unified Subtask 1a + 1b Multi-Label Sweep on dev_sv_xl_lexeme.npy."""
+    print("\n=== Experiment 1: Unified Subtask 1a + 1b Multi-Label Sweep ===")
+    thresholds = [0.32, 0.35, 0.38, 0.40, 0.42]
+    margins = [0.00, 0.04, 0.06, 0.08]
 
-    best_s1: dict[str, Any] = {"fcubed": -1.0, "preds": []}
-    print(f"{'Threshold':>9} | {'Temp':>6} | {'BCubed F1':>9} | {'Soft Spearman':>13}")
-    print("-" * 46)
+    rows: list[dict[str, Any]] = []
+    best_unified: dict[str, Any] = {"unified": -1.0, "preds": []}
+    best_1a: dict[str, Any] = {"fcubed": -1.0}
+    best_1b: dict[str, Any] = {"rho": -1.0}
 
-    for th in [0.30, 0.32, 0.35, 0.40]:
-        hard_preds: list[dict[str, Any] | None] = [None] * len(records)
-        word_clusters: dict[str, np.ndarray] = {}
-        word_centroids: dict[str, np.ndarray] = {}
+    for th in thresholds:
+        for delta in margins:
+            margin_arg = None if delta == 0.0 else delta
+            s1_preds = predict_subtask1(
+                records,
+                embs,
+                distance_threshold=th,
+                linkage="average",
+                multilabel_margin=margin_arg,
+            )
+            out_dir = Path(f"data/submissions/exp_cpu/s1_th_{th:.2f}_d_{delta:.2f}")
+            res = evaluate_predictions(s1_preds, None, gold_dir, out_dir)
+            fcubed = float(res["results"]["subtask1a"]["average"]["fcubed"])
+            rho = float(res["results"]["subtask1b"]["average"])
+            unified = 0.5 * (fcubed + rho)
 
-        for word, idxs in by_word.items():
-            w_emb = embs[idxs]
-            if len(w_emb) == 1:
-                lbls = np.array([0])
-            else:
-                lbls = AgglomerativeClustering(
-                    n_clusters=None, metric="cosine", linkage="average", distance_threshold=th
-                ).fit_predict(w_emb)
-            word_clusters[word] = lbls
-            uniq = sorted(set(int(c) for c in lbls))
-            cents = _l2_normalize(np.vstack([w_emb[lbls == c].mean(axis=0) for c in uniq]))
-            word_centroids[word] = cents
-            for idx, c in zip(idxs, lbls):
-                r = records[idx]
-                hard_preds[idx] = {
-                    "word": r.word,
-                    "period_label": r.period_label,
-                    "sentence_id": r.sentence_id,
-                    "label": [int(c)],
-                }
+            row = {
+                "th": th,
+                "delta": delta,
+                "fcubed": fcubed,
+                "rho": rho,
+                "unified": unified,
+                "preds": s1_preds,
+            }
+            rows.append(row)
+            if unified > best_unified["unified"]:
+                best_unified = row
+            if fcubed > best_1a["fcubed"]:
+                best_1a = row
+            if rho > best_1b["rho"]:
+                best_1b = row
 
-        s1_preds = [p for p in hard_preds if p is not None]
-        res = evaluate_predictions(
-            s1_preds, None, gold_dir, Path(f"data/submissions/exp_cpu/s1_th_{th}")
+    print("\n--- Subtask 1a + 1b Multi-Label Sweep Summary ---")
+    print(f"{'th':>6} | {'delta':>6} | {'1a BCubed F1':>12} | {'1b Spearman':>11} | {'Unified':>8}")
+    print("-" * 55)
+    for r in rows:
+        print(
+            f"{r['th']:6.2f} | {r['delta']:6.2f} | {r['fcubed']:12.4f} | "
+            f"{r['rho']:11.4f} | {r['unified']:8.4f}"
         )
-        fcubed = float(res["results"]["subtask1a"]["average"]["fcubed"])
-        if fcubed > best_s1["fcubed"]:
-            best_s1 = {"fcubed": fcubed, "threshold": th, "preds": s1_preds}
 
-        for temp in [0.05, 0.10, 0.20]:
-            pred_jsds: list[float] = []
-            gold_jsds: list[float] = []
-            for word, idxs in by_word.items():
-                w_emb = embs[idxs]
-                cents = word_centroids[word]
-                probs = _softmax(w_emb @ cents.T, temp)
-
-                by_period_pred: dict[str, list[np.ndarray]] = defaultdict(list)
-                by_period_gold: dict[str, list[int]] = defaultdict(list)
-                for local_i, idx in enumerate(idxs):
-                    r = records[idx]
-                    by_period_pred[r.period_label].append(probs[local_i])
-                    if r.gold_s1:
-                        by_period_gold[r.period_label].extend(r.gold_s1)
-
-                periods = sorted(by_period_pred.keys())
-                for p1, p2 in zip(periods, periods[1:]):
-                    d1 = np.mean(by_period_pred[p1], axis=0)
-                    d2 = np.mean(by_period_pred[p2], axis=0)
-                    pred_jsds.append(float(jensenshannon(d1, d2, base=2.0)))
-
-                    g_vocab = sorted(set(by_period_gold[p1]) | set(by_period_gold[p2]))
-                    g1 = np.array([by_period_gold[p1].count(v) for v in g_vocab], dtype=float)
-                    g2 = np.array([by_period_gold[p2].count(v) for v in g_vocab], dtype=float)
-                    g1 /= g1.sum()
-                    g2 /= g2.sum()
-                    gold_jsds.append(float(jensenshannon(g1, g2, base=2.0)))
-
-            rho, _ = spearmanr(gold_jsds, pred_jsds)
-            print(f"{th:9.2f} | {temp:6.2f} | {fcubed:9.4f} | {float(rho):13.4f}")
-
-    return best_s1, best_s1["preds"]
+    print(
+        f"\nBest Unified: th={best_unified['th']:.2f}, delta={best_unified['delta']:.2f} "
+        f"-> 1a={best_unified['fcubed']:.4f}, 1b={best_unified['rho']:.4f}, "
+        f"unified={best_unified['unified']:.4f}"
+    )
+    print(
+        f"Peak Subtask 1a: th={best_1a['th']:.2f}, delta={best_1a['delta']:.2f} "
+        f"-> BCubed F1={best_1a['fcubed']:.4f} (1b={best_1a['rho']:.4f})"
+    )
+    print(
+        f"Peak Subtask 1b: th={best_1b['th']:.2f}, delta={best_1b['delta']:.2f} "
+        f"-> Spearman={best_1b['rho']:.4f} (1a={best_1b['fcubed']:.4f})"
+    )
+    return best_unified, best_unified["preds"]
 
 
 def run_subtask2_experiment(
@@ -125,8 +134,8 @@ def run_subtask2_experiment(
     embs: np.ndarray | None,
     gold_dir: Path,
 ) -> dict[str, Any]:
-    """Experiment 2: Cluster-Pooled Sense Matching (or instance ensemble if embs missing)."""
-    print("\n=== Experiment 2: Subtask 2 Cluster-Pooled Sense Matching ===")
+    """Experiment 2: Full Threshold Grid + Cluster-Level Sense Classification."""
+    print("\n=== Experiment 2: Subtask 2 Threshold Grid & Cluster-Sense Classification ===")
     by_word: dict[str, list[int]] = defaultdict(list)
     for i, r in enumerate(records):
         by_word[r.word].append(i)
@@ -151,62 +160,100 @@ def run_subtask2_experiment(
                 np.array([0])
                 if len(w_emb) == 1
                 else AgglomerativeClustering(
-                    n_clusters=None, metric="cosine", linkage="average", distance_threshold=0.35
+                    n_clusters=None, metric="cosine", linkage="average", distance_threshold=0.40
                 ).fit_predict(w_emb)
             )
-        alphas = [0.0, 0.5, 0.7, 1.0]
-    else:
-        print("  [INFO] Subtask 1 embeddings not cached; running instance-level sweep (alpha=0.0).")
-        alphas = [0.0]
 
-    best: dict[str, Any] = {"macro_f1": -1.0, "preds": []}
+    inst_thresholds = [0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
+    cluster_thresholds = [0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
+
+    table_rows: list[tuple[str, str, str, float]] = []
+    best: dict[str, Any] = {"macro_f1": -1.0, "preds": [], "per_word": {}}
+
+    def _consider(
+        model_name: str,
+        method: str,
+        param: str,
+        pred_labels: list[int],
+    ) -> float:
+        nonlocal best
+        macro_f1, per_word = _eval_s2_macro_f1(records, by_word, pred_labels)
+        if macro_f1 > best["macro_f1"]:
+            best = {
+                "model": model_name,
+                "method": method,
+                "param": param,
+                "macro_f1": macro_f1,
+                "per_word": per_word,
+                "preds": [
+                    {"word": r.word, "sentence_id": r.sentence_id, "label": lbl}
+                    for r, lbl in zip(records, pred_labels)
+                ],
+            }
+        return macro_f1
+
     for name, inst_scores in eval_models.items():
-        best_raw: tuple[float, float] = (-1.0, 0.0)
-        best_pooled: tuple[float, float, float] = (-1.0, 0.0, 0.0)
-        for alpha in alphas:
-            blended = inst_scores.copy()
-            if alpha > 0.0 and embs is not None:
-                for word, idxs in by_word.items():
-                    lbls = clusters_by_word[word]
-                    w_scores = inst_scores[idxs]
-                    c_means = {c: float(np.mean(w_scores[lbls == c])) for c in set(lbls)}
-                    for local_i, idx in enumerate(idxs):
-                        blended[idx] = alpha * c_means[lbls[local_i]] + (1.0 - alpha) * inst_scores[idx]
+        # 1. Global instance-level threshold sweep
+        best_inst = (-1.0, 0.0)
+        for th in inst_thresholds:
+            pred_labels = [int(s >= th) for s in inst_scores]
+            f1 = _consider(name, "instance_global", f"th={th:.2f}", pred_labels)
+            if f1 > best_inst[0]:
+                best_inst = (f1, th)
+        table_rows.append((name, "instance_global", f"th={best_inst[1]:.2f}", best_inst[0]))
 
-            for th in [0.35, 0.40, 0.45, 0.50, 0.55, 0.60]:
-                preds = [
-                    {"word": r.word, "sentence_id": r.sentence_id, "label": int(s >= th)}
-                    for r, s in zip(records, blended)
-                ]
-                per_word = {}
-                for w, idxs in by_word.items():
-                    g = [records[i].gold_s2 for i in idxs]
-                    p = [preds[i]["label"] for i in idxs]
-                    per_word[w] = float(f1_score(g, p, average="macro"))
-                macro_f1 = float(np.mean(list(per_word.values())))
-                if alpha == 0.0 and macro_f1 > best_raw[0]:
-                    best_raw = (macro_f1, th)
-                if alpha > 0.0 and macro_f1 > best_pooled[0]:
-                    best_pooled = (macro_f1, alpha, th)
-                if macro_f1 > best["macro_f1"]:
-                    best = {
-                        "model": name,
-                        "alpha": alpha,
-                        "th": th,
-                        "macro_f1": macro_f1,
-                        "per_word": per_word,
-                        "preds": preds,
-                    }
-        pooled_str = f", pooled={best_pooled[0]:.4f} (alpha={best_pooled[1]}, th={best_pooled[2]:.2f})" if best_pooled[0] >= 0 else ""
-        print(f"  {name:30s} | raw={best_raw[0]:.4f} (th={best_raw[1]:.2f}){pooled_str}")
+        # 2. Cluster-level Sense Classification (th=0.40 clusters)
+        if embs is None:
+            continue
+
+        for agg_name, agg_fn in [("cluster_mean", np.mean), ("cluster_p75", lambda x: np.percentile(x, 75))]:
+            cluster_assigned_scores = np.zeros(len(records), dtype=np.float32)
+            word_cluster_vals: dict[str, list[float]] = {}
+            for word, idxs in by_word.items():
+                lbls = clusters_by_word[word]
+                w_scores = inst_scores[idxs]
+                c_vals: dict[int, float] = {
+                    int(c): float(agg_fn(w_scores[lbls == c])) for c in set(int(x) for x in lbls)
+                }
+                word_cluster_vals[word] = list(c_vals.values())
+                for local_i, idx in enumerate(idxs):
+                    cluster_assigned_scores[idx] = c_vals[int(lbls[local_i])]
+
+            # 2a. Global thresholds on cluster-aggregated scores
+            best_cg = (-1.0, 0.0)
+            for th in cluster_thresholds:
+                pred_labels = [int(s >= th) for s in cluster_assigned_scores]
+                f1 = _consider(name, f"{agg_name}_global", f"th={th:.2f}", pred_labels)
+                if f1 > best_cg[0]:
+                    best_cg = (f1, th)
+            table_rows.append((name, f"{agg_name}_global", f"th={best_cg[1]:.2f}", best_cg[0]))
+
+            # 2b. Per-word adaptive thresholds (largest gap & 2-component GMM, fallback=0.65)
+            for adapt_name, adapt_fn in [
+                (f"{agg_name}_gap", _adaptive_gap_threshold),
+                (f"{agg_name}_gmm2", _adaptive_gmm_threshold),
+            ]:
+                pred_labels = [0] * len(records)
+                for word, idxs in by_word.items():
+                    th_w = adapt_fn(word_cluster_vals[word], fallback=0.65)
+                    for idx in idxs:
+                        pred_labels[idx] = int(cluster_assigned_scores[idx] >= th_w)
+                f1 = _consider(name, adapt_name, "fallback=0.65", pred_labels)
+                table_rows.append((name, adapt_name, "fallback=0.65", f1))
+
+    print(f"\n{'Model':30s} | {'Method':22s} | {'Param':14s} | {'Macro-F1':>8}")
+    print("-" * 83)
+    for model_name, method, param, f1 in table_rows:
+        print(f"{model_name:30s} | {method:22s} | {param:14s} | {f1:8.4f}")
 
     print(
-        f"Best Subtask 2: model={best['model']}, alpha={best['alpha']}, "
-        f"th={best['th']:.2f} -> Macro-F1={best['macro_f1']:.4f}"
+        f"\nBest Subtask 2: model={best['model']}, method={best['method']}, "
+        f"{best['param']} -> Macro-F1={best['macro_f1']:.4f}"
     )
-    for w in ["kvinna", "fröken"]:
-        if w in best["per_word"]:
-            print(f"  {w}: {best['per_word'][w]:.4f}")
+    print("Per-word Macro-F1:")
+    for w in sorted(best["per_word"]):
+        print(f"  {w:15s}: {best['per_word'][w]:.4f}")
+
     evaluate_predictions(None, best["preds"], gold_dir, Path("data/submissions/exp_cpu/best_s2"))
     return best
 
@@ -228,11 +275,14 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if embs is not None:
-        best_s1, s1_preds = run_soft_jsd_experiment(records, embs, gold_dir)
+        best_s1, s1_preds = run_unified_subtask1_sweep(records, embs, gold_dir)
         with (out_dir / "SV_subtask1.jsonl").open("w", encoding="utf-8") as f:
             for rec in s1_preds:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        print(f"Saved best Subtask 1 (BCubed F1={best_s1['fcubed']:.4f}) -> {out_dir / 'SV_subtask1.jsonl'}")
+        print(
+            f"Saved best Subtask 1 (th={best_s1['th']:.2f}, delta={best_s1['delta']:.2f}, "
+            f"1a={best_s1['fcubed']:.4f}, 1b={best_s1['rho']:.4f}) -> {out_dir / 'SV_subtask1.jsonl'}"
+        )
     else:
         print("[INFO] embeddings/dev_sv_xl_lexeme.npy not found; skipping Experiment 1.")
 
